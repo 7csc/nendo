@@ -1,0 +1,85 @@
+syntax = "proto3";
+
+package api;
+
+option go_package = "github.com/7csc/nendo/internal/api";
+
+service ContainerService {
+    rpc PullImage (PullImageRequest) returns (stream PullImageResponse);
+    rpc RunContainer (RunContainerRequest) returns (stream RunContainerResponse);
+
+    rpc StopContainer (StopContainerRequest) returns (StopContainerResponse);
+    rpc RemoveContainer (RemoveContainerRequest) returns (RemoveContainerResponse);
+    rpc ListContainers (ListContainersRequest) returns (ListContainersResponse);
+
+    rpc ExecContainer(stream ExecRequest) returns (stream ExecResponse);
+}
+
+message PullImageRequest {
+    string image_name = 1;
+}
+
+message PullImageResponse {
+    // message is kept for compatibility or final status
+    string message = 1; 
+    int64 current = 2;
+    int64 total = 3;
+}
+
+message RunContainerRequest {
+    string image_name = 1;
+    string container_id = 2;
+    repeated string command = 3;
+}
+
+message RunContainerResponse {
+    string container_id = 1;
+    string output = 2;
+}
+
+message StopContainerRequest {
+    string container_id = 1;
+}
+
+message StopContainerResponse {
+    string message = 1;
+}
+
+message RemoveContainerRequest {
+    string container_id = 1;
+}
+
+message RemoveContainerResponse {
+    string message = 1;
+}
+
+message ListContainersRequest {}
+
+message ListContainersResponse {
+    repeated ContainerInfo containers = 1;
+}
+
+message ContainerInfo {
+    string id = 1;
+    string image = 2;
+    string status = 3;
+    string created_at = 4;
+}
+
+message ExecRequest {
+    oneof data {
+        ExecStart start = 1;
+        bytes stdin = 2;
+    }
+}
+
+message ExecStart {
+    string container_id = 1;
+    repeated string command = 2;
+    bool tty = 3;
+}
+
+message ExecResponse {
+    bytes stdout = 1;
+    bytes stderr = 2;
+}
