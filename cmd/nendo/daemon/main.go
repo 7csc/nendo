@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"runtime"
 	"syscall"
+	"time"
 
 	"github.com/7csc/nendo/internal/api"
 	"github.com/7csc/nendo/internal/repository"
@@ -24,6 +25,10 @@ const (
 	imagesDir     = rootDir + "/images"
 	containersDir = rootDir + "/containers"
 	sockAddr      = "/run/nendo.sock"
+
+	// shutdownTimeout bounds how long to wait for in-flight RPCs, such as
+	// attached `run` or `logs -f` streams, before closing them forcibly.
+	shutdownTimeout = 5 * time.Second
 )
 
 func init() {
@@ -35,6 +40,11 @@ func init() {
 	}
 }
 
+func fatal(msg string, err error) {
+	slog.Error(msg, "error", err)
+	os.Exit(1)
+}
+
 func main() {
 	opts := &slog.HandlerOptions{
 		Level: slog.LevelDebug,
@@ -44,34 +54,32 @@ func main() {
 
 	slog.Info("Starting daemon...")
 
-	// ToDo: If it's not safe, rewrite it.
-	os.MkdirAll(imagesDir, 0755)
-	os.MkdirAll(rootDir+"/containers", 0755)
+	for _, dir := range []string{imagesDir, containersDir} {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			fatal("Failed to create directory", err)
+		}
+	}
 
 	iRepo := repository.NewLocalImageRepo(imagesDir, &repository.CraneRegistryClient{})
-	cRepo := repository.NewFileSystemContainerRepo(containersDir)
-
 	factory := &usecase.LibcontainerFactory{StateDir: containersDir}
+	cRepo := repository.NewFileSystemContainerRepo(containersDir, factory)
+
 	uc, err := usecase.NewContainerUsecase(cRepo, iRepo, factory, containersDir)
 	if err != nil {
-		slog.Error("Failed to create container usecase", "error", err)
-		os.Exit(1)
+		fatal("Failed to create container usecase", err)
 	}
 
 	if err := os.RemoveAll(sockAddr); err != nil {
-		slog.Error("Failed to remove socket", "error", err)
-		os.Exit(1)
+		fatal("Failed to remove socket", err)
 	}
 
 	lis, err := net.Listen("unix", sockAddr)
 	if err != nil {
-		slog.Error("Failed to listen unix socket", "error", err)
-		os.Exit(1)
+		fatal("Failed to listen unix socket", err)
 	}
 
 	if err := os.Chmod(sockAddr, 0666); err != nil {
-		slog.Error("Failed to chmod socket", "error", err)
-		os.Exit(1)
+		fatal("Failed to chmod socket", err)
 	}
 
 	s := grpc.NewServer()
@@ -83,12 +91,17 @@ func main() {
 		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 		<-sigCh
 		slog.Info("Shutting down...")
+
+		timer := time.AfterFunc(shutdownTimeout, func() {
+			slog.Warn("Graceful shutdown timed out, closing remaining connections")
+			s.Stop()
+		})
 		s.GracefulStop()
+		timer.Stop()
 	}()
 
 	slog.Info("Server started", "address", sockAddr)
 	if err := s.Serve(lis); err != nil {
-		slog.Error("Failed to serve", "error", err)
-		os.Exit(1)
+		fatal("Failed to serve", err)
 	}
 }

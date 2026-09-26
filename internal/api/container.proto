@@ -13,6 +13,7 @@ service ContainerService {
     rpc ListContainers (ListContainersRequest) returns (ListContainersResponse);
 
     rpc ExecContainer(stream ExecRequest) returns (stream ExecResponse);
+    rpc ContainerLogs(ContainerLogsRequest) returns (stream ContainerLogsResponse);
 }
 
 message PullImageRequest {
@@ -34,7 +35,7 @@ message RunContainerRequest {
 
 message RunContainerResponse {
     string container_id = 1;
-    string output = 2;
+    bytes output = 2;
 }
 
 message StopContainerRequest {
@@ -70,6 +71,7 @@ message ExecRequest {
     oneof data {
         ExecStart start = 1;
         bytes stdin = 2;
+        TerminalSize resize = 3;
     }
 }
 
@@ -77,9 +79,28 @@ message ExecStart {
     string container_id = 1;
     repeated string command = 2;
     bool tty = 3;
+    // Initial terminal size. Only used when tty is true.
+    TerminalSize size = 4;
+}
+
+message TerminalSize {
+    uint32 rows = 1;
+    uint32 cols = 2;
 }
 
 message ExecResponse {
     bytes stdout = 1;
     bytes stderr = 2;
+    // Set only on the last message, once the process has exited.
+    optional int32 exit_code = 3;
+}
+
+message ContainerLogsRequest {
+    string container_id = 1;
+    // Keep streaming new output until the container stops.
+    bool follow = 2;
+}
+
+message ContainerLogsResponse {
+    bytes data = 1;
 }

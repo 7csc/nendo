@@ -81,13 +81,34 @@ Start a container using a specified image.
 `<id>` must be an arbitrary unique string.
 
 ```bash
-# syntax: sudo ./bin/nendo-cli run <image_name> <id> <command>
+# syntax: sudo ./bin/nendo-cli run [-d] <image_name> <id> <command...>
 
-# Example: Run sleep command in an ubuntu container (runs in background)
-sudo ./bin/nendo-cli run ubuntu:latest my-ubuntu "sleep 1000"
+# Example: Run a command and stream its output until it exits
+sudo ./bin/nendo-cli run alpine my-alpine sh -c 'echo hello'
+
+# Example: Run sleep command in an ubuntu container in the background
+sudo ./bin/nendo-cli run -d ubuntu:latest my-ubuntu sleep 1000
 ```
 
-> **Note**: The current implementation does not fully support interactive mode (equivalent to `-it`). Since it runs via the daemon process, stdout is redirected to a log file.
+Without `-d`, the CLI streams the container's output until it exits. Interrupting the CLI (e.g. with Ctrl-C) detaches from the container without stopping it.
+Short image names are normalized, so `alpine`, `alpine:latest` and `docker.io/library/alpine:latest` refer to the same image.
+
+> **Note**: The current implementation does not support interactive mode for `run` (equivalent to `-it`). Use `exec` to interact with a running container.
+
+#### Execute a Command in a Running Container
+
+```bash
+# syntax: sudo ./bin/nendo-cli exec <id> <command...>
+
+# Start an interactive shell
+sudo ./bin/nendo-cli exec my-ubuntu bash
+
+# Pipe data in and out
+echo hello | sudo ./bin/nendo-cli exec my-ubuntu cat
+```
+
+A pseudo terminal is allocated when both stdin and stdout are terminals, and its size follows the local terminal.
+The exit code of the command is returned as the exit code of the CLI.
 
 #### List Containers
 
@@ -100,20 +121,23 @@ sudo ./bin/nendo-cli list
 Example Output:
 ```text
 ID              IMAGE           STATUS     CREATED
-my-ubuntu       ubuntu:latest   running    2025-12-27T12:00:00Z
+my-ubuntu       ubuntu:latest   running    2 minutes ago
 ```
 
 #### Check Logs
 
-Container stdout is recorded in the following file:
+Show the output of a container. Use `-f` to keep following the output until the container stops.
 
 ```bash
-sudo cat /var/lib/nendo/containers/<id>/container.log
+sudo ./bin/nendo-cli logs my-ubuntu
+sudo ./bin/nendo-cli logs -f my-ubuntu
 ```
+
+The output is also recorded in `/var/lib/nendo/containers/<id>/container.log`.
 
 #### Stop a Container
 
-Stop a running container.
+Stop a running container. It is sent `SIGTERM`, and `SIGKILL` if it has not exited after 10 seconds.
 
 ```bash
 sudo ./bin/nendo-cli stop my-ubuntu

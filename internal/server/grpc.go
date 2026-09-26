@@ -5,11 +5,15 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/7csc/nendo/internal/api"
 	"github.com/7csc/nendo/internal/usecase"
+	"google.golang.org/protobuf/proto"
 )
+
+const streamChunkSize = 32 * 1024
 
 type GRPCServer struct {
 	api.UnimplementedContainerServiceServer
@@ -18,7 +22,8 @@ type GRPCServer struct {
 
 func (s *GRPCServer) PullImage(req *api.PullImageRequest, stream api.ContainerService_PullImageServer) error {
 	onProgress := func(current, total int64) {
-		stream.Send(&api.PullImageResponse{
+		// Progress is best effort; a failed send surfaces as a cancelled stream.
+		_ = stream.Send(&api.PullImageResponse{
 			Current: current,
 			Total:   total,
 		})
@@ -32,9 +37,12 @@ func (s *GRPCServer) PullImage(req *api.PullImageRequest, stream api.ContainerSe
 }
 
 func (s *GRPCServer) RunContainer(req *api.RunContainerRequest, stream api.ContainerService_RunContainerServer) error {
+	ctx := stream.Context()
 	pr, pw := io.Pipe()
+	// Once we stop reading, writes to pw fail instead of blocking.
+	defer pr.Close()
 
-	err := s.Usecase.RunContainer(stream.Context(), req.ContainerId, req.ImageName, req.Command, pw)
+	err := s.Usecase.RunContainer(ctx, req.ContainerId, req.ImageName, req.Command, pw)
 	if err != nil {
 		return err
 	}
@@ -43,22 +51,28 @@ func (s *GRPCServer) RunContainer(req *api.RunContainerRequest, stream api.Conta
 		return err
 	}
 
-	buf := make([]byte, 1024)
+	// Stop streaming when the client goes away (e.g. a detached run), even
+	// if the container produces no output.
+	stop := context.AfterFunc(ctx, func() {
+		pr.CloseWithError(ctx.Err())
+	})
+	defer stop()
+
+	buf := make([]byte, streamChunkSize)
 	for {
 		n, err := pr.Read(buf)
 		if n > 0 {
-			if sendErr := stream.Send(&api.RunContainerResponse{Output: string(buf[:n])}); sendErr != nil {
+			if sendErr := stream.Send(&api.RunContainerResponse{Output: buf[:n]}); sendErr != nil {
 				return sendErr
 			}
 		}
 		if err != nil {
-			if err == io.EOF {
-				break
+			if err == io.EOF || ctx.Err() != nil {
+				return nil
 			}
 			return err
 		}
 	}
-	return nil
 }
 
 func (s *GRPCServer) RemoveContainer(ctx context.Context, req *api.RemoveContainerRequest) (*api.RemoveContainerResponse, error) {
@@ -66,7 +80,7 @@ func (s *GRPCServer) RemoveContainer(ctx context.Context, req *api.RemoveContain
 	if err != nil {
 		return nil, err
 	}
-	return &api.RemoveContainerResponse{Message: "Remove"}, nil
+	return &api.RemoveContainerResponse{Message: "Container removed"}, nil
 }
 
 func (s *GRPCServer) StopContainer(ctx context.Context, req *api.StopContainerRequest) (*api.StopContainerResponse, error) {
@@ -102,75 +116,126 @@ func (s *GRPCServer) ExecContainer(stream api.ContainerService_ExecContainerServ
 		return errors.New("first message must be ExecStart")
 	}
 
-	slog.Info("Exec requesting", "id", startInfo.ContainerId, "cmd", startInfo.Command)
+	slog.Info("Exec requesting", "id", startInfo.ContainerId, "cmd", startInfo.Command, "tty", startInfo.Tty)
 
-	stdinReader := &execStdinAdapter{stream: stream}
+	// gRPC streams do not support concurrent Send calls, but stdout and
+	// stderr are written from different goroutines.
+	send := &lockedSender{stream: stream}
+	resize := make(chan usecase.TerminalSize, 1)
 
-	stdoutPr, stdoutPw := io.Pipe()
-	stderrPr, stderrPw := io.Pipe()
-
-	go s.streamOutput(stdoutPr, stderrPr, stream)
-
-	err = s.Usecase.ExecContainer(
-		stream.Context(),
-		startInfo.ContainerId,
-		startInfo.Command,
-		stdinReader,
-		stdoutPw,
-		stderrPw,
-	)
-
-	stdoutPw.Close()
-	stderrPw.Close()
-
+	code, err := s.Usecase.ExecContainer(stream.Context(), startInfo.ContainerId, usecase.ExecOptions{
+		Command: startInfo.Command,
+		Tty:     startInfo.Tty,
+		Size:    toTerminalSize(startInfo.Size),
+		Resize:  resize,
+		Stdin:   &execStdinAdapter{stream: stream, resize: resize},
+		Stdout:  &execOutputWriter{send: send},
+		Stderr:  &execOutputWriter{send: send, stderr: true},
+	})
 	if err != nil {
 		slog.Error("Exec failed", "error", err)
 		return err
 	}
-	return nil
+	return send.Send(&api.ExecResponse{ExitCode: proto.Int32(int32(code))})
 }
 
+func toTerminalSize(size *api.TerminalSize) usecase.TerminalSize {
+	const maxSize = 1<<16 - 1
+	return usecase.TerminalSize{
+		Rows: uint16(min(size.GetRows(), maxSize)),
+		Cols: uint16(min(size.GetCols(), maxSize)),
+	}
+}
+
+type lockedSender struct {
+	mu     sync.Mutex
+	stream api.ContainerService_ExecContainerServer
+}
+
+func (l *lockedSender) Send(resp *api.ExecResponse) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.stream.Send(resp)
+}
+
+// execOutputWriter sends everything written to it as ExecResponse messages.
+type execOutputWriter struct {
+	send   *lockedSender
+	stderr bool
+}
+
+func (w *execOutputWriter) Write(p []byte) (int, error) {
+	// Send serializes the message before returning, so p is not retained.
+	resp := &api.ExecResponse{Stdout: p}
+	if w.stderr {
+		resp = &api.ExecResponse{Stderr: p}
+	}
+	if err := w.send.Send(resp); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+// execStdinAdapter reads stdin data from an exec stream and forwards
+// terminal resize requests to resize.
 type execStdinAdapter struct {
 	stream api.ContainerService_ExecContainerServer
+	resize chan usecase.TerminalSize
 	buf    []byte
 }
 
 func (a *execStdinAdapter) Read(p []byte) (int, error) {
-	if len(a.buf) > 0 {
-		n := copy(p, a.buf)
-		a.buf = a.buf[n:]
-		return n, nil
+	for len(a.buf) == 0 {
+		req, err := a.stream.Recv()
+		if err != nil {
+			return 0, err
+		}
+		switch data := req.Data.(type) {
+		case *api.ExecRequest_Stdin:
+			a.buf = data.Stdin
+		case *api.ExecRequest_Resize:
+			a.pushResize(toTerminalSize(data.Resize))
+		}
 	}
 
-	req, err := a.stream.Recv()
-	if err != nil {
-		return 0, err
-	}
-
-	data := req.GetStdin()
-	if len(data) == 0 {
-		return 0, nil
-	}
-
-	n := copy(p, data)
-	if n < len(data) {
-		a.buf = data[n:]
-	}
+	n := copy(p, a.buf)
+	a.buf = a.buf[n:]
 	return n, nil
 }
 
-func (s *GRPCServer) streamOutput(stdout, stderr io.Reader, stream api.ContainerService_ExecContainerServer) {
-	buf := make([]byte, 1024)
-	for {
-		n, err := stdout.Read(buf)
-		if n > 0 {
-			if sendErr := stream.Send(&api.ExecResponse{Stdout: buf[:n]}); sendErr != nil {
-				return
-			}
-		}
-		if err != nil {
-			return
-		}
-
+// pushResize delivers size without blocking, replacing a pending request
+// that has not been handled yet since only the latest size matters.
+func (a *execStdinAdapter) pushResize(size usecase.TerminalSize) {
+	select {
+	case a.resize <- size:
+		return
+	default:
 	}
+	select {
+	case <-a.resize:
+	default:
+	}
+	select {
+	case a.resize <- size:
+	default:
+	}
+}
+
+func (s *GRPCServer) ContainerLogs(req *api.ContainerLogsRequest, stream api.ContainerService_ContainerLogsServer) error {
+	return s.Usecase.ContainerLogs(stream.Context(), req.ContainerId, req.Follow, &logsWriter{stream: stream})
+}
+
+type logsWriter struct {
+	stream api.ContainerService_ContainerLogsServer
+}
+
+func (w *logsWriter) Write(p []byte) (int, error) {
+	for sent := 0; sent < len(p); {
+		n := min(len(p)-sent, streamChunkSize)
+		if err := w.stream.Send(&api.ContainerLogsResponse{Data: p[sent : sent+n]}); err != nil {
+			return sent, err
+		}
+		sent += n
+	}
+	return len(p), nil
 }

@@ -7,6 +7,13 @@ import (
 	"github.com/opencontainers/runc/libcontainer"
 )
 
+// Container statuses. These match the strings returned by libcontainer.Status.
+const (
+	StatusCreated = "created"
+	StatusRunning = "running"
+	StatusStopped = "stopped"
+)
+
 // Define the methoods possessed by libcontainer.Container
 type ContainerInstance interface {
 	Run(process *libcontainer.Process) error
@@ -35,7 +42,11 @@ type Container struct {
 // Data Access Interface
 type ContainerRepository interface {
 	Save(c *Container) error
+	// LoadAll restores every container from persistent storage.
 	LoadAll() ([]*Container, error)
+	// List returns a snapshot of the known containers. The returned
+	// metadata are copies and may be modified freely by the caller.
+	List() []*Container
 	Find(id string) (*Container, error)
 	Delete(id string) error
 	UpdateStatus(id, status string) error

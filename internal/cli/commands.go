@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"text/tabwriter"
@@ -28,18 +29,30 @@ var (
 	client   api.ContainerServiceClient
 )
 
+// ExitCodeError reports that the CLI should exit with Code without printing
+// anything, e.g. to propagate the exit code of an exec'd process.
+type ExitCodeError struct {
+	Code int
+}
+
+func (e *ExitCodeError) Error() string {
+	return fmt.Sprintf("exit status %d", e.Code)
+}
+
 var RootCmd = &cobra.Command{
 	Use:   "nendo",
 	Short: "CLI for nendo runtime",
+	// main prints errors itself.
+	SilenceErrors: true,
 	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
-		var err error
-		// ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		// defer cancel()
+		// Arguments are valid at this point, so later errors are not usage errors.
+		cmd.SilenceUsage = true
 
-		conn, err := grpc.NewClient("unix://"+sockAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		c, err := grpc.NewClient("unix://"+sockAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 		if err != nil {
 			return fmt.Errorf("connection failed: %v\n(Is the daemon running?)", err)
 		}
+		conn = c
 		client = api.NewContainerServiceClient(conn)
 		return nil
 	},
@@ -54,17 +67,26 @@ var RootCmd = &cobra.Command{
 func init() {
 	RootCmd.PersistentFlags().StringVar(&sockAddr, "sock", defaultSockAddr, "Path to the daemon socket")
 
+	// Flags after the first argument belong to the container command
+	// (e.g. `nendo exec id ls -la`), not to nendo.
+	runCmd.Flags().SetInterspersed(false)
+	execCmd.Flags().SetInterspersed(false)
+
+	runCmd.Flags().BoolVarP(&runDetach, "detach", "d", false, "Run the container in the background and print its ID")
+	logsCmd.Flags().BoolVarP(&logsFollow, "follow", "f", false, "Follow log output until the container stops")
+
 	RootCmd.AddCommand(pullCmd)
 	RootCmd.AddCommand(runCmd)
 	RootCmd.AddCommand(stopCmd)
 	RootCmd.AddCommand(rmCmd)
 	RootCmd.AddCommand(listCmd)
 	RootCmd.AddCommand(execCmd)
+	RootCmd.AddCommand(logsCmd)
 }
 
 var pullCmd = &cobra.Command{
 	Use:   "pull [image]",
-	Short: "Pull on image from a registry",
+	Short: "Pull an image from a registry",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		image := args[0]
@@ -98,10 +120,8 @@ var pullCmd = &cobra.Command{
 					)
 				} else if resp.Total != int64(bar.GetMax64()) {
 					bar.ChangeMax64(resp.Total)
-					bar.Set64(resp.Current)
-				} else {
-					bar.Set64(resp.Current)
 				}
+				bar.Set64(resp.Current)
 			}
 		}
 
@@ -113,6 +133,8 @@ var pullCmd = &cobra.Command{
 		return nil
 	},
 }
+
+var runDetach bool
 
 var runCmd = &cobra.Command{
 	Use:   "run [image] [id] [command...]",
@@ -128,15 +150,26 @@ var runCmd = &cobra.Command{
 			command = args[2:]
 		}
 
-		fmt.Printf("Running container %s (%s)...\n", id, image)
+		// Cancelling the stream detaches from the container without stopping it.
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 
-		stream, err := client.RunContainer(context.Background(), &api.RunContainerRequest{
+		stream, err := client.RunContainer(ctx, &api.RunContainerRequest{
 			ImageName:   image,
 			ContainerId: id,
 			Command:     command,
 		})
 		if err != nil {
 			return fmt.Errorf("failed to start container: %w", err)
+		}
+
+		// The first message confirms that the container has started.
+		if _, err := stream.Recv(); err != nil {
+			return fmt.Errorf("failed to start container: %w", err)
+		}
+		if runDetach {
+			fmt.Println(id)
+			return nil
 		}
 
 		for {
@@ -147,22 +180,20 @@ var runCmd = &cobra.Command{
 			if err != nil {
 				return fmt.Errorf("failed to receive response: %w", err)
 			}
-			if resp.Output != "" {
-				fmt.Println(resp.Output)
-			}
+			os.Stdout.Write(resp.Output)
 		}
-		fmt.Println("\nContainer finished")
 		return nil
 	},
 }
 
 var stopCmd = &cobra.Command{
 	Use:   "stop [id]",
-	Short: "Stop a running contaiener",
+	Short: "Stop a running container",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		id := args[0]
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		// Leave room for the daemon's grace period before it resorts to SIGKILL.
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 
 		_, err := client.StopContainer(ctx, &api.StopContainerRequest{ContainerId: id})
@@ -195,17 +226,17 @@ var rmCmd = &cobra.Command{
 var listCmd = &cobra.Command{
 	Use:   "list",
 	Short: "List all containers",
+	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-
-		w := tabwriter.NewWriter(os.Stdout, 0, 0, 3, ' ', 0)
 
 		resp, err := client.ListContainers(ctx, &api.ListContainersRequest{})
 		if err != nil {
 			return err
 		}
 
+		w := tabwriter.NewWriter(os.Stdout, 0, 0, 3, ' ', 0)
 		fmt.Fprintln(w, "ID\tIMAGE\tSTATUS\tCREATED")
 
 		green := color.New(color.FgGreen).SprintFunc()
@@ -223,13 +254,14 @@ var listCmd = &cobra.Command{
 				statusStr = yellow(c.Status)
 			}
 
-			createdAt, _ := time.Parse(time.RFC3339, c.CreatedAt)
-			relative_time := humanize.Time(createdAt)
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", c.Id, c.Image, statusStr, relative_time)
+			created := c.CreatedAt
+			if createdAt, err := time.Parse(time.RFC3339, c.CreatedAt); err == nil {
+				created = humanize.Time(createdAt)
+			}
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", c.Id, c.Image, statusStr, created)
 		}
 
-		w.Flush()
-		return nil
+		return w.Flush()
 	},
 }
 
@@ -241,56 +273,72 @@ var execCmd = &cobra.Command{
 		id := args[0]
 		command := args[1:]
 
-		if term.IsTerminal(int(os.Stdin.Fd())) {
-			oldState, err := term.MakeRaw(int(os.Stdin.Fd()))
-			if err != nil {
-				return fmt.Errorf("failed to set raw mode: %w", err)
-			}
-			defer term.Restore(int(os.Stdin.Fd()), oldState)
-		}
+		stdinFd := int(os.Stdin.Fd())
+		stdoutFd := int(os.Stdout.Fd())
+		// Only allocate a TTY when attached to a terminal, so that piping
+		// data in and out (e.g. `echo hi | nendo exec id cat`) works.
+		tty := term.IsTerminal(stdinFd) && term.IsTerminal(stdoutFd)
 
-		stream, err := client.ExecContainer(context.Background())
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		stream, err := client.ExecContainer(ctx)
 		if err != nil {
 			return fmt.Errorf("failed to start exec stream: %w", err)
 		}
 
-		err = stream.Send(&api.ExecRequest{
-			Data: &api.ExecRequest_Start{
-				Start: &api.ExecStart{
-					ContainerId: id,
-					Command:     command,
-					Tty:         true,
-				},
-			},
-		})
-		if err != nil {
+		// Send and CloseSend must not be called concurrently.
+		var sendMu sync.Mutex
+		send := func(req *api.ExecRequest) error {
+			sendMu.Lock()
+			defer sendMu.Unlock()
+			return stream.Send(req)
+		}
+
+		start := &api.ExecStart{
+			ContainerId: id,
+			Command:     command,
+			Tty:         tty,
+		}
+		if tty {
+			start.Size = terminalSize(stdoutFd)
+		}
+		if err := send(&api.ExecRequest{Data: &api.ExecRequest_Start{Start: start}}); err != nil {
 			return fmt.Errorf("failed to send init config: %w", err)
 		}
 
+		if tty {
+			oldState, err := term.MakeRaw(stdinFd)
+			if err != nil {
+				return fmt.Errorf("failed to set raw mode: %w", err)
+			}
+			defer term.Restore(stdinFd, oldState)
+
+			stopResize := watchResize(stdoutFd, func(size *api.TerminalSize) {
+				_ = send(&api.ExecRequest{Data: &api.ExecRequest_Resize{Resize: size}})
+			})
+			defer stopResize()
+		}
+
 		go func() {
-			buf := make([]byte, 1024)
+			buf := make([]byte, 32*1024)
 			for {
 				n, err := os.Stdin.Read(buf)
-				if err != nil {
-					if err == io.EOF {
-						stream.CloseSend()
-						return
-					}
-					return
-				}
 				if n > 0 {
-					err = stream.Send(&api.ExecRequest{
-						Data: &api.ExecRequest_Stdin{
-							Stdin: buf[:n],
-						},
-					})
-					if err != nil {
+					if sendErr := send(&api.ExecRequest{Data: &api.ExecRequest_Stdin{Stdin: buf[:n]}}); sendErr != nil {
 						return
 					}
+				}
+				if err != nil {
+					sendMu.Lock()
+					stream.CloseSend()
+					sendMu.Unlock()
+					return
 				}
 			}
 		}()
 
+		exitCode := 0
 		for {
 			resp, err := stream.Recv()
 			if err == io.EOF {
@@ -300,12 +348,55 @@ var execCmd = &cobra.Command{
 				return fmt.Errorf("exec stream error: %w", err)
 			}
 			if len(resp.Stdout) > 0 {
-				fmt.Print(string(resp.Stdout))
+				os.Stdout.Write(resp.Stdout)
 			}
 			if len(resp.Stderr) > 0 {
 				os.Stderr.Write(resp.Stderr)
 			}
+			if resp.ExitCode != nil {
+				exitCode = int(resp.GetExitCode())
+			}
+		}
+		if exitCode != 0 {
+			return &ExitCodeError{Code: exitCode}
 		}
 		return nil
+	},
+}
+
+// terminalSize returns the size of the terminal fd, or nil if unknown.
+func terminalSize(fd int) *api.TerminalSize {
+	width, height, err := term.GetSize(fd)
+	if err != nil {
+		return nil
+	}
+	return &api.TerminalSize{Rows: uint32(height), Cols: uint32(width)}
+}
+
+var logsFollow bool
+
+var logsCmd = &cobra.Command{
+	Use:   "logs [id]",
+	Short: "Show the output of a container",
+	Args:  cobra.ExactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		stream, err := client.ContainerLogs(context.Background(), &api.ContainerLogsRequest{
+			ContainerId: args[0],
+			Follow:      logsFollow,
+		})
+		if err != nil {
+			return err
+		}
+
+		for {
+			resp, err := stream.Recv()
+			if err == io.EOF {
+				return nil
+			}
+			if err != nil {
+				return fmt.Errorf("failed to receive logs: %w", err)
+			}
+			os.Stdout.Write(resp.Data)
+		}
 	},
 }

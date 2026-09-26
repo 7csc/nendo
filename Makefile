@@ -9,7 +9,7 @@ PROTO_DIR=internal/api
 
 GO_BUILD_ENV=CGO_ENABLED=1 GOOS=linux GOARCH=amd64
 
-.PHONY: all build clean proto run-daemon check-root count
+.PHONY: all build build-daemon build-cli proto tidy test daemon clean check-root pull run list stop rm count
 
 all: build
 
@@ -28,7 +28,11 @@ build-cli:
 proto:
 	@echo "Generating protobuf code..."
 	buf dep update
-	buf generate $(PROTO_DIR)
+	buf generate --path $(PROTO_DIR)
+
+test:
+	@echo "Running tests..."
+	go test ./...
 
 tidy:
 	@echo "Tidying go modules..."
